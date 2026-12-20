@@ -106,7 +106,6 @@ class AdbDevice {
   public readonly serial: string;
   public readonly label: string;
   private screenSize: { w: number; h: number } | null = null;
-  private dumpedErrOnce = false;
 
   public constructor(serial: string, label: string) {
     this.serial = serial;
@@ -116,6 +115,12 @@ class AdbDevice {
   public getScreenSize(): { w: number; h: number } {
     if (this.screenSize) return this.screenSize;
     try {
+      const vp = this.shell('dumpsys input | grep "logicalFrame=" | head -n 1');
+      const vm = vp.match(/logicalFrame=\[0,\s*0,\s*(\d+),\s*(\d+)\]/);
+      if (vm) {
+        this.screenSize = { w: Number(vm[1]), h: Number(vm[2]) };
+        return this.screenSize;
+      }
       const out = this.shell('wm size');
       const m = out.match(/Override size:\s*(\d+)x(\d+)/) || out.match(/Physical size:\s*(\d+)x(\d+)/);
       if (m) {
@@ -157,22 +162,24 @@ class AdbDevice {
     }
   }
 
+  public dismissKeyboardIfShown(): void {
+    try {
+      const shown = this.shell('dumpsys input_method | grep mInputShown=true || true');
+      if (shown.includes('mInputShown=true')) {
+        this.key(4);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   public dumpNodes(): UiNode[] {
     const remoteXml = `/sdcard/ds_ui_${this.label.replace(/[^a-zA-Z0-9]/g, '')}.xml`;
     try {
       this.shell(`rm -f ${remoteXml}; uiautomator dump ${remoteXml} >/dev/null 2>&1 || true`, 15_000);
       const xml = this.shell(`cat ${remoteXml} 2>/dev/null || true`, 10_000);
-      const parsed = parseUiNodes(xml);
-      if (parsed.length === 0 && !this.dumpedErrOnce) {
-        this.dumpedErrOnce = true;
-        console.warn(`[${this.label}] dumpNodes returned 0 nodes (xmlLen=${xml.length})`);
-      }
-      return parsed;
-    } catch (err) {
-      if (!this.dumpedErrOnce) {
-        this.dumpedErrOnce = true;
-        console.warn(`[${this.label}] dumpNodes error:`, err instanceof Error ? err.message : String(err));
-      }
+      return parseUiNodes(xml);
+    } catch {
       return [];
     }
   }
@@ -197,7 +204,7 @@ class AdbDevice {
     }
     const sample = lastNodes
       .filter((n) => n.label)
-      .slice(0, 25)
+      .slice(0, 28)
       .map((n) => `[${n.label}]`)
       .join(' ');
     throw new Error(`[${this.label}] Timed out waiting for ${desc}. Visible: ${sample}`);
@@ -214,17 +221,6 @@ class AdbDevice {
   public typeAscii(text: string): void {
     const escaped = text.replace(/ /g, '%s');
     this.shell(`input text "${escaped}"`);
-  }
-
-  public dismissKeyboardIfShown(): void {
-    try {
-      const shown = this.shell('dumpsys input_method | grep mInputShown=true || true');
-      if (shown.includes('mInputShown=true')) {
-        this.key(4);
-      }
-    } catch {
-      // ignore
-    }
   }
 
   public key(code: number | string): void {
@@ -254,7 +250,7 @@ class AdbDevice {
       const out = this.adb(['logcat', '-d', '*:E']);
       return out
         .split(/\r?\n/)
-        .filter((line) => /duosanctuary|Capacitor|AndroidRuntime|WebView/i.test(line))
+        .filter((line) => /duosanctuary|duo-ota|Capacitor|AndroidRuntime|WebView|FileProvider/i.test(line))
         .slice(-20)
         .join('\n');
     } catch {
@@ -372,31 +368,42 @@ function extractModalEmojis(nodes: UiNode[]): string {
     const idx = fpNode.label.indexOf('Mã an toàn 6 emoji:');
     return fpNode.label.slice(idx + 'Mã an toàn 6 emoji:'.length).trim().replace(/\s+/g, '');
   }
-  const showcase = nodes.find((n) => n.label.includes('6 emoji an toàn'));
+  const showcase = nodes.find((n) => n.label.includes('6 emoji an toàn:'));
   if (showcase) {
-    const inside = nodes
-      .filter((n) => n.y1 >= showcase.y1 && n.y2 <= showcase.y2 && n.text.trim().length > 0 && n.text.trim().length <= 6)
-      .map((n) => n.text.trim())
-      .join('');
-    if (inside.length > 0) return inside;
-  }
-  const shareBtn = nodes.find((n) => n.label.includes('Chia sẻ mã ghép đôi'));
-  const descNode = nodes.find((n) => n.label.includes('đối chiếu 6 emoji này'));
-  if (shareBtn && descNode) {
-    const emojis = nodes
-      .filter(
-        (n) =>
-          n.cy > descNode.y2 &&
-          n.cy < shareBtn.y1 &&
-          n.text.trim().length > 0 &&
-          n.text.trim().length <= 4 &&
-          /\p{Extended_Pictographic}/u.test(n.text)
-      )
-      .map((n) => n.text.trim())
-      .join('');
-    if (emojis.length > 0) return emojis;
+    const idx = showcase.label.indexOf('6 emoji an toàn:');
+    return showcase.label.slice(idx + '6 emoji an toàn:'.length).trim().replace(/\s+/g, '');
   }
   return '';
+}
+
+async function openSecurityModal(dev: AdbDevice): Promise<UiNode[]> {
+  dev.ensureForeground();
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const nodes = dev.dumpNodes();
+    if (nodes.some((n) => n.label.includes('Bảo mật & Cài đặt phòng'))) {
+      return nodes;
+    }
+    const secBtn =
+      nodes.find((n) => n.label.includes('Thông tin bảo mật')) ??
+      nodes.find((n) => n.label.includes('Mã an toàn 6 emoji:')) ??
+      nodes.find((n) => n.label.includes('Xem cách kết nối'));
+    if (secBtn) {
+      dev.tapNode(secBtn);
+      await sleep(750);
+    } else {
+      await sleep(500);
+    }
+  }
+  await dev.waitForNode((n) => n.label.includes('Bảo mật & Cài đặt phòng'), 8_000, 'security modal');
+  return dev.dumpNodes();
+}
+
+async function closeSecurityModal(dev: AdbDevice): Promise<void> {
+  const closeBtn = dev.findNode((n) => n.label.includes('Đóng hộp thoại'));
+  if (closeBtn) {
+    dev.tapNode(closeBtn);
+    await sleep(450);
+  }
 }
 
 async function sendTextMsg(dev: AdbDevice, text: string): Promise<void> {
@@ -409,27 +416,32 @@ async function sendTextMsg(dev: AdbDevice, text: string): Promise<void> {
   dev.tapNode(box);
   await sleep(300);
   dev.typeAscii(text);
-  await sleep(300);
-  const sendBtn = await dev.waitForNode((n) => n.label.includes('Gửi tin nhắn'), 5_000, 'send btn');
+  await sleep(350);
+
+  let sendBtn = dev.findNode((n) => n.label.includes('Gửi tin nhắn'));
+  if (!sendBtn || !sendBtn.enabled) {
+    dev.tapNode(box);
+    await sleep(250);
+    dev.typeAscii(text);
+    await sleep(300);
+    sendBtn = await dev.waitForNode((n) => n.label.includes('Gửi tin nhắn'), 5_000, 'send btn');
+  }
   dev.tapNode(sendBtn);
   await sleep(300);
   dev.dismissKeyboardIfShown();
-  await sleep(250);
+  await sleep(300);
 }
 
 async function main(): Promise<void> {
-  const vivoSerial = process.argv[2] || '10CEAQ0N150044U';
-  const mumuSerial = process.argv[3];
-  if (!mumuSerial) {
-    throw new Error('Usage: npx tsx scripts/backtest-dual-android.ts <vivoSerial> <mumuSerial>');
-  }
+  const vivoSerial = process.argv[2] || '192.168.1.8:38057';
+  const mumuSerial = process.argv[3] || 'emulator-5554';
 
   const vivo = new AdbDevice(vivoSerial, 'Vivo');
   const mumu = new AdbDevice(mumuSerial, 'MuMu');
   const passphrase = `duok-${crypto.randomBytes(4).toString('hex')}-2026`;
 
-  console.log(`\n=== Duo Sanctuary Dual-Android Live Backtest (Round 2) ===`);
-  console.log(`Device A (Anh): ${vivo.serial} (Vivo V2338A)`);
+  console.log(`\n=== Duo Sanctuary Dual-Device Live Backtest (Round 3 • 11 Features) ===`);
+  console.log(`Device A (Anh): ${vivo.serial} (Vivo V2338A Wi-Fi ADB)`);
   console.log(`Device B (Em):  ${mumu.serial} (MuMuPlayer Android 15)`);
   console.log(`Room Code:      ${passphrase}\n`);
 
@@ -442,11 +454,11 @@ async function main(): Promise<void> {
   mumu.shell(`pm grant ${APP_PKG} android.permission.CAMERA`);
   mumu.shell(`pm grant ${APP_PKG} android.permission.RECORD_AUDIO`);
   vivo.shell('input keyevent 224');
-  vivo.shell('svc power stayon usb');
+  vivo.shell('svc power stayon true');
 
   vivo.launchClean();
   mumu.launchClean();
-  await sleep(1500);
+  await sleep(1800);
 
   // 1. Pairing & 24/7 Cloud Blind Relay -> P2P
   try {
@@ -459,8 +471,8 @@ async function main(): Promise<void> {
     const mumuNodes = mumu.dumpNodes();
     const vivoSeesEm = vivoNodes.some((n) => n.label === 'Em');
     const mumuSeesAnh = mumuNodes.some((n) => n.label === 'Anh');
-    vivo.screenshot('bt2_01_p2p_vivo.png');
-    mumu.screenshot('bt2_01_p2p_mumu.png');
+    vivo.screenshot('bt3_01_p2p_vivo.png');
+    mumu.screenshot('bt3_01_p2p_mumu.png');
     record(
       '1. Pairing & Cloud 24/7 -> P2P',
       vivoSeesEm && mumuSeesAnh,
@@ -473,27 +485,14 @@ async function main(): Promise<void> {
 
   // 2. ECDH P-256 + 6-Emoji Safety Fingerprint Match
   try {
-    vivo.ensureForeground();
-    mumu.ensureForeground();
-    const secBtnV = await vivo.waitForNode((n) => n.label.includes('Thông tin bảo mật'), 6_000, 'Vivo sec btn');
-    const secBtnM = await mumu.waitForNode((n) => n.label.includes('Thông tin bảo mật'), 6_000, 'MuMu sec btn');
-    vivo.tapNode(secBtnV);
-    mumu.tapNode(secBtnM);
-    await sleep(700);
-
-    const vivoNodes = vivo.dumpNodes();
-    const mumuNodes = mumu.dumpNodes();
-    const vivoFp = extractModalEmojis(vivoNodes);
-    const mumuFp = extractModalEmojis(mumuNodes);
-    vivo.screenshot('bt2_02_sas_vivo.png');
-    mumu.screenshot('bt2_02_sas_mumu.png');
-
-    const closeV = vivoNodes.find((n) => n.label.includes('Đóng hộp thoại'));
-    const closeM = mumuNodes.find((n) => n.label.includes('Đóng hộp thoại'));
-    if (closeV) vivo.tapNode(closeV);
-    if (closeM) mumu.tapNode(closeM);
-    await sleep(450);
-
+    const vivoModalNodes = await openSecurityModal(vivo);
+    const mumuModalNodes = await openSecurityModal(mumu);
+    const vivoFp = extractModalEmojis(vivoModalNodes);
+    const mumuFp = extractModalEmojis(mumuModalNodes);
+    vivo.screenshot('bt3_02_sas_vivo.png');
+    mumu.screenshot('bt3_02_sas_mumu.png');
+    await closeSecurityModal(vivo);
+    await closeSecurityModal(mumu);
     const matched = Boolean(vivoFp && mumuFp && vivoFp === mumuFp);
     record('2. ECDH 6-Emoji Safety Fingerprint', matched, `Vivo=[${vivoFp}] === MuMu=[${mumuFp}]`);
   } catch (err) {
@@ -501,8 +500,8 @@ async function main(): Promise<void> {
   }
 
   // 3. Bidirectional E2EE Text Chat & Read Receipts
-  const msgA = 'Hello-Vivo-100';
-  const msgB = 'Reply-MuMu-200';
+  const msgA = 'Hello-Vivo-301';
+  const msgB = 'Reply-MuMu-302';
   try {
     await sendTextMsg(vivo, msgA);
     await mumu.waitForNode((n) => n.label.includes(msgA), 12_000, 'msgA on MuMu');
@@ -511,18 +510,18 @@ async function main(): Promise<void> {
     await sleep(700);
     const vivoRead = vivo.dumpNodes().some((n) => n.label.includes('Đã xem'));
     const mumuRead = mumu.dumpNodes().some((n) => n.label.includes('Đã xem'));
-    vivo.screenshot('bt2_03_chat_vivo.png');
-    mumu.screenshot('bt2_03_chat_mumu.png');
+    vivo.screenshot('bt3_03_chat_vivo.png');
+    mumu.screenshot('bt3_03_chat_mumu.png');
     record(
       '3. Bidirectional E2EE Chat & Read Receipt',
       true,
-      `Delivered both ways; read receipts (Vivo=${vivoRead}, MuMu=${mumuRead})`
+      `Both delivered; read receipts (Vivo=${vivoRead}, MuMu=${mumuRead})`
     );
   } catch (err) {
     record('3. Bidirectional E2EE Chat & Read Receipt', false, err instanceof Error ? err.message : String(err));
   }
 
-  // 4. Emoji Reaction & Reply Quote
+  // 4. Emoji Reaction & Quoted Reply
   try {
     mumu.ensureForeground();
     const reactBtn = await mumu.waitForNode((n) => n.label.includes('Thả cảm xúc'), 5_000, 'react btn');
@@ -535,8 +534,8 @@ async function main(): Promise<void> {
     const replyBtn = await mumu.waitForNode((n) => n.label.includes('Trả lời tin nhắn'), 5_000, 'reply btn');
     mumu.tapNode(replyBtn);
     await sleep(350);
-    await sendTextMsg(mumu, 'Quoted-reply-300');
-    await vivo.waitForNode((n) => n.label.includes('Quoted-reply-300'), 10_000, 'reply on Vivo');
+    await sendTextMsg(mumu, 'Quoted-reply-303');
+    await vivo.waitForNode((n) => n.label.includes('Quoted-reply-303'), 10_000, 'reply on Vivo');
     const vivoHasHeart = vivo.dumpNodes().some((n) => n.label.includes('❤️'));
     record('4. Reaction & Reply Quote', true, `Reply delivered on Vivo; heart synced=${vivoHasHeart}`);
   } catch (err) {
@@ -545,7 +544,7 @@ async function main(): Promise<void> {
 
   // 5. Two-Way Message Delete
   try {
-    const tempMsg = 'Temp-del-999';
+    const tempMsg = 'Temp-del-304';
     await sendTextMsg(mumu, tempMsg);
     await vivo.waitForNode((n) => n.label.includes(tempMsg), 10_000, 'tempMsg on Vivo');
     const delBtns = mumu.dumpNodes().filter((n) => n.label.includes('Xóa tin nhắn hai phía'));
@@ -559,11 +558,10 @@ async function main(): Promise<void> {
     record('5. Two-Way Message Delete', false, err instanceof Error ? err.message : String(err));
   }
 
-  // 6. P2P Original Multi-Chunk File Transfer (>190 KB PNG) + Native Save + SHA-256 Match
+  // 6. P2P Original Multi-Chunk File Transfer + Native Save + SHA-256 Match
   const localPng = path.join(os.tmpdir(), TEST_FILE_NAME);
   try {
     const generated = generateTestPng(localPng);
-    console.log(`   Generated test PNG: ${generated.size} bytes, SHA-256=${generated.sha256.slice(0, 16)}...`);
     mumu.adb(['push', localPng, `/sdcard/Download/${TEST_FILE_NAME}`]);
     mumu.shell(`am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/${TEST_FILE_NAME}`);
     await sleep(600);
@@ -575,15 +573,6 @@ async function main(): Promise<void> {
 
     let fileNode = mumu.findNode((n) => n.label.includes(TEST_FILE_NAME));
     if (!fileNode) {
-      const filesApp = mumu.findNode((n) => n.text === 'Files' || n.text === 'Tệp');
-      if (filesApp) {
-        mumu.tapNode(filesApp);
-        await sleep(1200);
-        fileNode = mumu.findNode((n) => n.label.includes(TEST_FILE_NAME));
-      }
-    }
-    if (!fileNode) {
-      // Try Downloads / Tải xuống chip or drawer
       const dlChip = mumu.findNode((n) => n.text === 'Downloads' || n.text === 'Tải xuống');
       if (dlChip) {
         mumu.tapNode(dlChip);
@@ -607,12 +596,8 @@ async function main(): Promise<void> {
       }
     }
     if (!fileNode) {
-      // Fallback: documentsui Search button
       const searchBtn = mumu.findNode(
-        (n) =>
-          n.label.includes('Search') ||
-          n.label.includes('Tìm kiếm') ||
-          n.resourceId.includes('option_menu_search')
+        (n) => n.label.includes('Search') || n.label.includes('Tìm kiếm') || n.resourceId.includes('option_menu_search')
       );
       if (searchBtn) {
         mumu.tapNode(searchBtn);
@@ -624,10 +609,7 @@ async function main(): Promise<void> {
         fileNode = mumu.findNode((n) => n.label.includes(TEST_FILE_NAME));
       }
     }
-    if (!fileNode) {
-      mumu.screenshot('bt2_06_picker_mumu.png');
-      throw new Error('Could not find duo-p2p-test.png in Android file picker');
-    }
+    if (!fileNode) throw new Error('Could not find duo-p2p-test.png in picker');
     mumu.tapNode(fileNode);
     await sleep(1000);
 
@@ -636,8 +618,7 @@ async function main(): Promise<void> {
     if (dlBtns.length === 0) throw new Error('Tải về button missing on Vivo');
     vivo.tapNode(dlBtns[dlBtns.length - 1]);
     await sleep(2000);
-    vivo.screenshot('bt2_06_file_vivo.png');
-    mumu.screenshot('bt2_06_file_mumu.png');
+    vivo.screenshot('bt3_06_file_vivo.png');
 
     const shaOut = vivo.shell(`sha256sum /sdcard/Download/DuoSanctuary/${TEST_FILE_NAME} 2>/dev/null || echo MISSING`);
     const remoteSha = shaOut.split(/\s+/)[0] || '';
@@ -667,24 +648,24 @@ async function main(): Promise<void> {
     record('7. Encrypted Voice Note', false, err instanceof Error ? err.message : String(err));
   }
 
-  // 8. HD Video Call (Ring -> Accept -> Active -> PiP -> Mute -> Hangup)
+  // 8. HD Video Call Lifecycle
   try {
     vivo.ensureForeground();
     const videoBtn = await vivo.waitForNode((n) => n.label.includes('Gọi video HD E2EE'), 6_000, 'video call btn');
     vivo.tapNode(videoBtn);
     const acceptBtn = await mumu.waitForNode(
       (n) => n.label.includes('Nhận Video') || n.label.includes('Chỉ Thoại'),
-      12_000,
-      'incoming call banner'
+      15_000,
+      'incoming call banner on MuMu'
     );
-    mumu.screenshot('bt2_08_incoming_mumu.png');
+    mumu.screenshot('bt3_08_incoming_mumu.png');
     mumu.tapNode(acceptBtn);
     await sleep(2500);
 
     const vivoHangup = await vivo.waitForNode((n) => n.label.includes('Kết thúc cuộc gọi'), 10_000, 'hangup on Vivo');
     await mumu.waitForNode((n) => n.label.includes('Kết thúc cuộc gọi'), 10_000, 'hangup on MuMu');
-    vivo.screenshot('bt2_08_call_vivo.png');
-    mumu.screenshot('bt2_08_call_mumu.png');
+    vivo.screenshot('bt3_08_call_vivo.png');
+    mumu.screenshot('bt3_08_call_mumu.png');
 
     const pipBtn = vivo.findNode((n) => n.label.includes('Thu gọn video'));
     if (pipBtn) {
@@ -698,10 +679,12 @@ async function main(): Promise<void> {
     }
     const hangupNow = vivo.findNode((n) => n.label.includes('Kết thúc cuộc gọi')) ?? vivoHangup;
     vivo.tapNode(hangupNow);
-    await sleep(1000);
+    await sleep(1200);
     const stillInCall = mumu.dumpNodes().some((n) => n.label.includes('Kết thúc cuộc gọi'));
     record('8. HD Video Call Lifecycle', !stillInCall, `Ringing, Accept, PiP, Mute & Hangup OK (mumuCleared=${!stillInCall})`);
   } catch (err) {
+    vivo.screenshot('bt3_08_fail_vivo.png');
+    mumu.screenshot('bt3_08_fail_mumu.png');
     record('8. HD Video Call Lifecycle', false, err instanceof Error ? err.message : String(err));
   }
 
@@ -711,9 +694,7 @@ async function main(): Promise<void> {
     await mumu.waitForNode((n) => n.label.includes('P2P Trực Tiếp'), 20_000, 'MuMu auto-open & reconnect');
     const historyKept = mumu.dumpNodes().some((n) => n.label.includes(msgA) || n.label.includes(msgB));
 
-    const secBtn = await mumu.waitForNode((n) => n.label.includes('Thông tin bảo mật'), 6_000, 'sec modal btn');
-    mumu.tapNode(secBtn);
-    await sleep(600);
+    await openSecurityModal(mumu);
     const pinInput = await mumu.waitForNode((n) => n.className.includes('EditText'), 6_000, 'PIN input');
     mumu.tapNode(pinInput);
     await sleep(300);
@@ -724,8 +705,7 @@ async function main(): Promise<void> {
     const savePinBtn = await mumu.waitForNode((n) => n.label.includes('Lưu PIN'), 5_000, 'Lưu PIN');
     mumu.tapNode(savePinBtn);
     await sleep(700);
-    const closeModal = mumu.findNode((n) => n.label.includes('Đóng hộp thoại'));
-    if (closeModal) mumu.tapNode(closeModal);
+    await closeSecurityModal(mumu);
 
     mumu.launchClean();
     await mumu.waitForNode((n) => n.label.includes('Nhập PIN mở nhanh'), 12_000, 'PIN unlock screen');
@@ -735,13 +715,13 @@ async function main(): Promise<void> {
     };
     for (const d of ['1', '1', '1', '1']) {
       tapDigit(d);
-      await sleep(150);
+      await sleep(160);
     }
     await mumu.waitForNode((n) => n.label.includes('Mã PIN không đúng'), 6_000, 'wrong PIN rejection');
-    mumu.screenshot('bt2_09_pin_mumu.png');
+    mumu.screenshot('bt3_09_pin_mumu.png');
     for (const d of ['2', '5', '8', '0']) {
       tapDigit(d);
-      await sleep(150);
+      await sleep(160);
     }
     await mumu.waitForNode((n) => n.label.includes('P2P Trực Tiếp') || n.label === 'Anh', 15_000, 'unlock with 2580');
     record('9. Auto-Open & 4-Digit Quick PIN', historyKept, `History persisted=${historyKept}, wrong PIN rejected, 2580 unlocked`);
@@ -749,20 +729,36 @@ async function main(): Promise<void> {
     record('9. Auto-Open & 4-Digit Quick PIN', false, err instanceof Error ? err.message : String(err));
   }
 
-  // 10. Theme Toggle & Panic Wipe ("Khóa")
+  // 10. In-App GitHub OTA Manual Update Check
+  try {
+    await openSecurityModal(mumu);
+    const checkBtn = await mumu.waitForNode((n) => n.label.includes('Kiểm tra cập nhật'), 6_000, 'check update btn');
+    mumu.tapNode(checkBtn);
+    await mumu.waitForNode(
+      (n) => n.label.includes('phiên bản mới nhất') || n.label.includes('Đã có bản mới') || n.label.includes('Bản mới v'),
+      12_000,
+      'OTA check result'
+    );
+    await closeSecurityModal(mumu);
+    record('10. GitHub OTA Manual Check', true, 'Verified live GitHub manifest check inside SecurityModal');
+  } catch (err) {
+    record('10. GitHub OTA Manual Check', false, err instanceof Error ? err.message : String(err));
+  }
+
+  // 11. Theme Toggle & Synchronous peer-bye Panic Wipe
   try {
     const themeBtn = await mumu.waitForNode((n) => n.label.includes('giao diện sáng'), 6_000, 'theme toggle');
     mumu.tapNode(themeBtn);
     await sleep(500);
-    mumu.screenshot('bt2_10_light_mumu.png');
+    mumu.screenshot('bt3_11_light_mumu.png');
 
     const lockBtn = await mumu.waitForNode((n) => n.label.includes('Khóa và xóa sạch'), 6_000, 'Panic Wipe');
     mumu.tapNode(lockBtn);
     await mumu.waitForNode((n) => n.label.includes('Ghép đôi & vào phòng'), 10_000, 'back to VaultGate');
     await vivo.waitForNode((n) => n.label.includes('Phòng chờ 1/2'), 12_000, 'Vivo sees partner left');
-    record('10. Theme Toggle & Panic Wipe', true, 'Light mode toggled, MuMu wiped to VaultGate, Vivo updated to 1/2');
+    record('11. Theme Toggle & Sync peer-bye Wipe', true, 'Light mode toggled, MuMu wiped, Vivo immediately 1/2');
   } catch (err) {
-    record('10. Theme Toggle & Panic Wipe', false, err instanceof Error ? err.message : String(err));
+    record('11. Theme Toggle & Sync peer-bye Wipe', false, err instanceof Error ? err.message : String(err));
   }
 
   console.log('\n=== LOGCAT ERRORS (APP/WEBVIEW ONLY) ===');

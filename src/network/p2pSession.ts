@@ -114,6 +114,7 @@ export class P2PSession {
   private ecdh: EphemeralEcdh | null = null;
   private sessionKey: CryptoKey | null = null;
   private partnerId: string | null = null;
+  private partnerPublicKeyKey: string | null = null;
   private partnerPresent = false;
   private destroyed = false;
   private reconnectTimer: number | null = null;
@@ -682,6 +683,7 @@ export class P2PSession {
     }
     this.partnerPresent = false;
     this.partnerId = null;
+    this.partnerPublicKeyKey = null;
     this.sessionKey = null;
     this.callbacks.onPartnerIdentity(null);
     this.callbacks.onSafetyFingerprint(null);
@@ -710,9 +712,21 @@ export class P2PSession {
     publicKeyJwk: JsonWebKey,
     nickname: string
   ): Promise<void> {
+    const jwkId = `${publicKeyJwk.x ?? ''}:${publicKeyJwk.y ?? ''}`;
+    const alreadySynced =
+      this.partnerPresent &&
+      this.partnerId === senderId &&
+      this.partnerPublicKeyKey === jwkId &&
+      this.sessionKey !== null;
+
     this.partnerId = senderId;
     this.partnerPresent = true;
     this.callbacks.onPartnerIdentity(nickname);
+    if (alreadySynced) {
+      this.ensurePeerConnection();
+      return;
+    }
+    this.partnerPublicKeyKey = jwkId;
     if (!this.ecdh) {
       this.ecdh = await generateEphemeralEcdh();
     }

@@ -1,10 +1,10 @@
 {
-  "version": "1.2.0",
-  "versionCode": 2,
-  "publishedAt": "2026-12-20T12:22:47.786Z",
-  "apkUrl": "https://github.com/ledinhphanhieu-source/DuoSanctuary/releases/download/v1.2.0/DuoSanctuary.apk",
-  "apkSize": 3021086,
-  "sha256": "a515110a321c0d9e03565302213d5396615342c28dba4bf407c44feeb3bea4e0",
-  "changelog": "Bổ sung tự động cập nhật OTA qua GitHub (kiểm chứng SHA-256), gửi peer-bye đồng bộ khi rời phòng, tối ưu giao diện mobile & gọi Video HD.",
-  "releasePageUrl": "https://github.com/ledinhphanhieu-source/DuoSanctuary/releases/tag/v1.2.0"
+  "version": "1.2.1",
+  "versionCode": 3,
+  "publishedAt": "2026-12-20T12:53:53.112Z",
+  "apkUrl": "https://github.com/ledinhphanhieu-source/DuoSanctuary/releases/download/v1.2.1/DuoSanctuary.apk",
+  "apkSize": 3021342,
+  "sha256": "9a376b49c98bcfca1bc971820d905df61057a87f6f906dc2ecdef4b60aa8d2aa",
+  "changelog": "Nang cap Dual-Broker Simultaneous Mesh chong lech broker 2 may, giu on dinh 6-emoji ECDH va bo sung aria-label.",
+  "releasePageUrl": "https://github.com/ledinhphanhieu-source/DuoSanctuary/releases/tag/v1.2.1"
 }

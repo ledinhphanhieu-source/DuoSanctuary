@@ -146,7 +146,14 @@ export function SecurityModal({
           Khi cả hai cùng online, hãy đối chiếu 6 emoji này giống nhau trên hai máy để xác nhận không có ai nghe lén (MITM):
         </p>
 
-        <div className="fingerprint-showcase" aria-label="6 emoji an toàn">
+        <div
+          className="fingerprint-showcase"
+          aria-label={
+            safetyFingerprint
+              ? `6 emoji an toàn: ${safetyFingerprint.join(' ')}`
+              : '6 emoji an toàn'
+          }
+        >
           {safetyFingerprint ? (
             safetyFingerprint.map((emoji, idx) => <span key={`${emoji}-${idx}`}>{emoji}</span>)
           ) : (

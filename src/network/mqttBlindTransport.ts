@@ -8,15 +8,20 @@ import {
   encodeSubscribePacket,
 } from './mqttCodec';
 
+/**
+ * Dual-broker simultaneous mesh eliminates split-brain failures where Phone A
+ * lands on broker[0] and Phone B fails over to broker[1]. Both brokers receive
+ * every AES-256-GCM envelope; receivers deduplicate by envelope.id in O(1).
+ */
 export const DEFAULT_MQTT_BROKERS: readonly string[] = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
-  'wss://test.mosquitto.org:8881/mqtt',
 ];
 
-const CONNECT_TIMEOUT_MS = 6_000;
+const CONNECT_TIMEOUT_MS = 12_000;
 const PING_INTERVAL_MS = 20_000;
 const KEEP_ALIVE_SEC = 45;
+const MAX_SEEN_IDS = 500;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -31,29 +36,46 @@ export interface MqttBlindTransportOptions {
   brokers?: readonly string[];
 }
 
+interface BrokerLink {
+  url: string;
+  ws: WebSocket | null;
+  parser: MqttStreamParser;
+  ready: boolean;
+  packetIdCounter: number;
+  pingTimer: number | null;
+  connectTimer: number | null;
+  reconnectTimer: number | null;
+  reconnectAttempts: number;
+}
+
 export class MqttBlindTransport {
   private readonly topic: string;
   private readonly peerId: string;
-  private readonly brokers: readonly string[];
+  private readonly links: BrokerLink[];
   private readonly options: MqttBlindTransportOptions;
-  private readonly parser = new MqttStreamParser();
+  private readonly seenOrder: string[] = [];
+  private readonly seenSet = new Set<string>();
 
-  private ws: WebSocket | null = null;
-  private brokerIndex = 0;
-  private packetIdCounter = 1;
-  private ready = false;
   private destroyed = false;
-  private pingTimer: number | null = null;
-  private connectTimer: number | null = null;
-  private reconnectTimer: number | null = null;
+  private anyReadyNotified = false;
   private lastWillPayload: Uint8Array | null = null;
-  private reconnectAttempts = 0;
 
   public constructor(options: MqttBlindTransportOptions) {
     this.options = options;
     this.topic = `duo-sanctuary/v2/${options.roomHash}`;
     this.peerId = options.peerId;
-    this.brokers = options.brokers ?? DEFAULT_MQTT_BROKERS;
+    const brokerUrls = options.brokers ?? DEFAULT_MQTT_BROKERS;
+    this.links = brokerUrls.map((url) => ({
+      url,
+      ws: null,
+      parser: new MqttStreamParser(),
+      ready: false,
+      packetIdCounter: 1,
+      pingTimer: null,
+      connectTimer: null,
+      reconnectTimer: null,
+      reconnectAttempts: 0,
+    }));
   }
 
   public async start(): Promise<void> {
@@ -66,111 +88,122 @@ export class MqttBlindTransport {
     } catch {
       this.lastWillPayload = null;
     }
-    this.connectNext();
+    for (const link of this.links) {
+      this.connectLink(link);
+    }
   }
 
   public isReady(): boolean {
-    return this.ready && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return this.links.some((link) => link.ready && link.ws !== null && link.ws.readyState === WebSocket.OPEN);
   }
 
   public publishEnvelope(envelope: EncryptedEnvelope): boolean {
-    if (!this.isReady() || !this.ws) {
-      return false;
-    }
     const payload = encoder.encode(JSON.stringify(envelope));
     const packet = encodePublishPacket(this.topic, payload);
-    try {
-      this.ws.send(packet);
-      return true;
-    } catch {
-      return false;
+    let sentCount = 0;
+    for (const link of this.links) {
+      if (link.ready && link.ws && link.ws.readyState === WebSocket.OPEN) {
+        try {
+          link.ws.send(packet);
+          sentCount += 1;
+        } catch {
+          // Other active broker(s) still deliver seamlessly.
+        }
+      }
     }
+    return sentCount > 0;
   }
 
   public destroy(byeEnvelope?: EncryptedEnvelope | null): void {
     this.destroyed = true;
-    const wasReady = this.isReady();
-    this.ready = false;
-    this.clearTimers();
-    if (this.ws) {
-      if (this.ws.readyState === WebSocket.OPEN) {
-        if (wasReady && byeEnvelope) {
+    const byePacket = byeEnvelope
+      ? encodePublishPacket(this.topic, encoder.encode(JSON.stringify(byeEnvelope)))
+      : null;
+
+    for (const link of this.links) {
+      const wasReady = link.ready;
+      link.ready = false;
+      this.clearLinkTimers(link);
+      if (link.ws) {
+        if (link.ws.readyState === WebSocket.OPEN) {
+          if (wasReady && byePacket) {
+            try {
+              link.ws.send(byePacket);
+            } catch {
+              // Ignore final bye send error.
+            }
+          }
           try {
-            const payload = encoder.encode(JSON.stringify(byeEnvelope));
-            this.ws.send(encodePublishPacket(this.topic, payload));
+            link.ws.send(encodeDisconnectPacket());
           } catch {
-            // Ignore final bye send error.
+            // Ignore disconnect send error.
           }
         }
+        link.ws.onopen = null;
+        link.ws.onmessage = null;
+        link.ws.onclose = null;
+        link.ws.onerror = null;
         try {
-          this.ws.send(encodeDisconnectPacket());
+          link.ws.close(1000, 'Closed');
         } catch {
-          // Ignore disconnect send error.
+          // Ignore close error.
         }
+        link.ws = null;
       }
-      this.ws.onopen = null;
-      this.ws.onmessage = null;
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      try {
-        this.ws.close(1000, 'Closed');
-      } catch {
-        // Ignore close error.
-      }
-      this.ws = null;
+      link.parser.reset();
     }
-    this.parser.reset();
+    this.seenOrder.length = 0;
+    this.seenSet.clear();
   }
 
-  private clearTimers(): void {
-    if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
-      this.pingTimer = null;
+  private clearLinkTimers(link: BrokerLink): void {
+    if (link.pingTimer !== null) {
+      window.clearInterval(link.pingTimer);
+      link.pingTimer = null;
     }
-    if (this.connectTimer !== null) {
-      window.clearTimeout(this.connectTimer);
-      this.connectTimer = null;
+    if (link.connectTimer !== null) {
+      window.clearTimeout(link.connectTimer);
+      link.connectTimer = null;
     }
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    if (link.reconnectTimer !== null) {
+      window.clearTimeout(link.reconnectTimer);
+      link.reconnectTimer = null;
     }
   }
 
-  private connectNext(): void {
+  private connectLink(link: BrokerLink): void {
     if (this.destroyed) {
       return;
     }
-    this.clearTimers();
-    this.parser.reset();
-    this.ready = false;
+    this.clearLinkTimers(link);
+    link.parser.reset();
+    link.ready = false;
 
-    const url = this.brokers[this.brokerIndex % this.brokers.length];
     let socket: WebSocket;
     try {
-      socket = new WebSocket(url, 'mqtt');
+      socket = new WebSocket(link.url, 'mqtt');
     } catch {
-      this.scheduleReconnect(true);
+      this.scheduleLinkReconnect(link);
       return;
     }
     socket.binaryType = 'arraybuffer';
-    this.ws = socket;
+    link.ws = socket;
 
-    this.connectTimer = window.setTimeout(() => {
-      if (!this.ready && this.ws === socket) {
+    link.connectTimer = window.setTimeout(() => {
+      if (!link.ready && link.ws === socket) {
         try {
           socket.close();
         } catch {
-          // Trigger failover.
+          // Trigger retry.
         }
       }
     }, CONNECT_TIMEOUT_MS);
 
     socket.onopen = () => {
-      if (this.destroyed || this.ws !== socket) {
+      if (this.destroyed || link.ws !== socket) {
         return;
       }
-      const clientId = `ds-${this.peerId.slice(0, 12)}-${Math.floor(Math.random() * 9999)}`;
+      const clientId = `ds-${this.peerId.slice(0, 10)}-${Math.floor(Math.random() * 99999)}`;
       const connectPkt = encodeConnectPacket({
         clientId,
         keepAliveSec: KEEP_ALIVE_SEC,
@@ -181,12 +214,12 @@ export class MqttBlindTransport {
     };
 
     socket.onmessage = (event) => {
-      if (this.destroyed || this.ws !== socket || !(event.data instanceof ArrayBuffer)) {
+      if (this.destroyed || link.ws !== socket || !(event.data instanceof ArrayBuffer)) {
         return;
       }
       let packets;
       try {
-        packets = this.parser.push(event.data);
+        packets = link.parser.push(event.data);
       } catch {
         socket.close();
         return;
@@ -198,17 +231,20 @@ export class MqttBlindTransport {
             socket.close();
             return;
           }
-          const subId = this.packetIdCounter++;
-          if (this.packetIdCounter > 65000) this.packetIdCounter = 1;
+          const subId = link.packetIdCounter++;
+          if (link.packetIdCounter > 65000) link.packetIdCounter = 1;
           socket.send(encodeSubscribePacket(subId, this.topic));
         } else if (pkt.type === 'suback') {
-          if (this.connectTimer !== null) {
-            window.clearTimeout(this.connectTimer);
-            this.connectTimer = null;
+          if (link.connectTimer !== null) {
+            window.clearTimeout(link.connectTimer);
+            link.connectTimer = null;
           }
-          this.ready = true;
-          this.reconnectAttempts = 0;
-          this.startPingLoop(socket);
+          link.ready = true;
+          link.reconnectAttempts = 0;
+          this.startPingLoop(link, socket);
+          if (!this.anyReadyNotified) {
+            this.anyReadyNotified = true;
+          }
           this.options.onReady();
         } else if (pkt.type === 'publish' && pkt.topic === this.topic) {
           this.handlePublishedPayload(pkt.payload);
@@ -217,28 +253,30 @@ export class MqttBlindTransport {
     };
 
     socket.onclose = () => {
-      if (this.destroyed || this.ws !== socket) {
+      if (this.destroyed || link.ws !== socket) {
         return;
       }
-      this.ws = null;
-      const wasReady = this.ready;
-      this.ready = false;
-      this.clearTimers();
-      this.options.onDisconnected();
-      this.scheduleReconnect(!wasReady);
+      link.ws = null;
+      link.ready = false;
+      this.clearLinkTimers(link);
+      if (!this.isReady()) {
+        this.anyReadyNotified = false;
+        this.options.onDisconnected();
+      }
+      this.scheduleLinkReconnect(link);
     };
 
     socket.onerror = () => {
-      // onclose handles cleanup and broker failover.
+      // onclose handles cleanup and retry.
     };
   }
 
-  private startPingLoop(socket: WebSocket): void {
-    if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
+  private startPingLoop(link: BrokerLink, socket: WebSocket): void {
+    if (link.pingTimer !== null) {
+      window.clearInterval(link.pingTimer);
     }
-    this.pingTimer = window.setInterval(() => {
-      if (this.ws === socket && socket.readyState === WebSocket.OPEN) {
+    link.pingTimer = window.setInterval(() => {
+      if (link.ws === socket && socket.readyState === WebSocket.OPEN) {
         try {
           socket.send(encodePingReqPacket());
         } catch {
@@ -248,16 +286,28 @@ export class MqttBlindTransport {
     }, PING_INTERVAL_MS);
   }
 
-  private scheduleReconnect(rotateBroker: boolean): void {
+  private scheduleLinkReconnect(link: BrokerLink): void {
     if (this.destroyed) {
       return;
     }
-    if (rotateBroker) {
-      this.brokerIndex = (this.brokerIndex + 1) % this.brokers.length;
+    const delay = Math.min(10_000, 1200 * Math.pow(1.5, link.reconnectAttempts));
+    link.reconnectAttempts += 1;
+    link.reconnectTimer = window.setTimeout(() => this.connectLink(link), delay);
+  }
+
+  private markSeen(id: string): boolean {
+    if (this.seenSet.has(id)) {
+      return false;
     }
-    const delay = Math.min(8000, 900 * Math.pow(1.5, this.reconnectAttempts));
-    this.reconnectAttempts += 1;
-    this.reconnectTimer = window.setTimeout(() => this.connectNext(), delay);
+    this.seenSet.add(id);
+    this.seenOrder.push(id);
+    if (this.seenOrder.length > MAX_SEEN_IDS) {
+      const oldest = this.seenOrder.shift();
+      if (oldest) {
+        this.seenSet.delete(oldest);
+      }
+    }
+    return true;
   }
 
   private handlePublishedPayload(bytes: Uint8Array): void {
@@ -272,8 +322,10 @@ export class MqttBlindTransport {
       ) {
         return;
       }
-      // Ignore our own echoed messages from the pub/sub topic.
       if (parsed.senderId === this.peerId) {
+        return;
+      }
+      if (!this.markSeen(parsed.id)) {
         return;
       }
       this.options.onEnvelope(parsed);
