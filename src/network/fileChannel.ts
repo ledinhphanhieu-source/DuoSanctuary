@@ -7,7 +7,7 @@ import {
   sha256Hex,
   toArrayBuffer,
 } from '../crypto/e2ee';
-import type { FileControlMessage, ReplyReference } from '../shared/protocol';
+import type { EncryptedEnvelope, FileControlMessage, ReplyReference } from '../shared/protocol';
 import type { FileTransferProgress } from './types';
 
 export const FILE_CHUNK_SIZE = 65_536; // 64 KB
@@ -16,6 +16,7 @@ const MAX_BUFFERED_AMOUNT = 2 * 1024 * 1024; // 2 MB
 
 const PACKET_TYPE_CONTROL = 0x01;
 const PACKET_TYPE_CHUNK = 0x02;
+const PACKET_TYPE_ENVELOPE = 0x03;
 const KEY_MODE_MASTER = 0x00;
 const KEY_MODE_SESSION = 0x01;
 const TRANSFER_ID_BYTES = 36;
@@ -34,6 +35,7 @@ export interface FileChannelCallbacks {
     verified: boolean
   ) => void;
   onFileCancelled: (transferId: string) => void;
+  onEnvelopeReceived?: (envelope: EncryptedEnvelope) => void;
 }
 
 interface IncomingTransferState {
@@ -88,6 +90,26 @@ export class EncryptedFileChannel {
 
   public isOpen(): boolean {
     return this.channel !== null && this.channel.readyState === 'open';
+  }
+
+  public sendEnvelope(envelope: EncryptedEnvelope): boolean {
+    if (!this.channel || !this.isOpen()) {
+      return false;
+    }
+    try {
+      const jsonBytes = encoder.encode(JSON.stringify(envelope));
+      if (jsonBytes.byteLength > 240 * 1024) {
+        return false;
+      }
+      const packet = new Uint8Array(new ArrayBuffer(2 + jsonBytes.byteLength));
+      packet[0] = PACKET_TYPE_ENVELOPE;
+      packet[1] = KEY_MODE_MASTER;
+      packet.set(jsonBytes, 2);
+      this.channel.send(packet.buffer);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public cancelTransfer(transferId: string, notifyPeer = true): void {
@@ -359,6 +381,25 @@ export class EncryptedFileChannel {
     const packetType = bytes[0];
     const keyModeByte = bytes[1];
     const key = this.resolveKey(keyModeByte);
+
+    if (packetType === PACKET_TYPE_ENVELOPE) {
+      try {
+        const envelopeJson = decoder.decode(bytes.subarray(2));
+        const envelope = JSON.parse(envelopeJson) as EncryptedEnvelope;
+        if (
+          envelope &&
+          typeof envelope.id === 'string' &&
+          typeof envelope.senderId === 'string' &&
+          typeof envelope.iv === 'string' &&
+          typeof envelope.ciphertext === 'string'
+        ) {
+          this.callbacks.onEnvelopeReceived?.(envelope);
+        }
+      } catch {
+        // Ignore malformed relayed envelope on DataChannel.
+      }
+      return;
+    }
 
     if (packetType === PACKET_TYPE_CONTROL) {
       try {

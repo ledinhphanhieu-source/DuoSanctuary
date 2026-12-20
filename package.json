@@ -1,6 +1,6 @@
 {
   "name": "duo-sanctuary",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "private": true,
   "type": "module",
   "description": "Zero-telemetry E2EE private 2-person messenger, HD video call and unlimited P2P file sharing PWA.",

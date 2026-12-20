@@ -119,7 +119,11 @@ export class P2PSession {
   private destroyed = false;
   private reconnectTimer: number | null = null;
   private presenceTimer: number | null = null;
+  private lwtGraceTimer: number | null = null;
+  private ringRetryTimer: number | null = null;
   private reconnectAttempts = 0;
+  private readonly seenEnvelopeOrder: string[] = [];
+  private readonly seenEnvelopeSet = new Set<string>();
 
   // W3C Perfect Negotiation state
   private makingOffer = false;
@@ -157,6 +161,9 @@ export class P2PSession {
       onFileCompleted: (id, url, sha, verified) =>
         this.callbacks.onFileCompleted(id, url, sha, verified),
       onFileCancelled: (id) => this.callbacks.onFileCancelled(id),
+      onEnvelopeReceived: (envelope) => {
+        void this.handleEncryptedEnvelope(envelope);
+      },
     });
   }
 
@@ -275,6 +282,12 @@ export class P2PSession {
       await this.acquireAndAttachLocalMedia(video);
       this.ensurePeerConnection();
       await this.sendCallIntent('ring', video, callId);
+      this.clearRingRetryTimer();
+      this.ringRetryTimer = window.setTimeout(() => {
+        if (!this.destroyed && this.callState.status === 'outgoing' && this.callState.callId === callId) {
+          void this.sendCallIntent('ring', video, callId);
+        }
+      }, 2500);
     } catch (err) {
       const msg = this.formatMediaError(err);
       this.updateCallState({ ...INITIAL_CALL_STATE, error: msg });
@@ -430,6 +443,8 @@ export class P2PSession {
   public destroy(): void {
     this.destroyed = true;
     this.stopPresenceLoop();
+    this.clearLwtGraceTimer();
+    this.clearRingRetryTimer();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -452,6 +467,8 @@ export class P2PSession {
     }
     this.sessionKey = null;
     this.ecdh = null;
+    this.seenEnvelopeOrder.length = 0;
+    this.seenEnvelopeSet.clear();
   }
 
   private isPolite(): boolean {
@@ -467,9 +484,13 @@ export class P2PSession {
       roomHash: this.keys.roomHash,
       peerId: this.peerId,
       buildLastWillEnvelope: async () => {
-        const env = await this.buildEnvelope({ kind: 'peer-bye' }, false, false);
-        this.cachedByeEnvelope = env;
-        return env;
+        const lwtEnv = await this.buildEnvelope({ kind: 'peer-bye', reason: 'lwt' }, false, false);
+        this.cachedByeEnvelope = await this.buildEnvelope(
+          { kind: 'peer-bye', reason: 'explicit' },
+          false,
+          false
+        );
+        return lwtEnv;
       },
       onReady: () => {
         if (!this.partnerPresent) {
@@ -621,6 +642,11 @@ export class P2PSession {
     } else {
       this.sendRawSignal({ type: 'encrypted-envelope', envelope });
     }
+    if (this.fileChannel.isOpen() && !options.queueIfOffline) {
+      this.fileChannel.sendEnvelope(envelope);
+    } else if (this.fileChannel.isOpen() && payload.kind === 'chat-message') {
+      this.fileChannel.sendEnvelope(envelope);
+    }
   }
 
   private async handleServerFrame(frame: ServerSignalFrame): Promise<void> {
@@ -677,10 +703,45 @@ export class P2PSession {
     }
   }
 
+  private clearLwtGraceTimer(): void {
+    if (this.lwtGraceTimer !== null) {
+      window.clearTimeout(this.lwtGraceTimer);
+      this.lwtGraceTimer = null;
+    }
+  }
+
+  private clearRingRetryTimer(): void {
+    if (this.ringRetryTimer !== null) {
+      window.clearTimeout(this.ringRetryTimer);
+      this.ringRetryTimer = null;
+    }
+  }
+
+  private markEnvelopeSeen(id: string): boolean {
+    if (this.seenEnvelopeSet.has(id)) {
+      return false;
+    }
+    this.seenEnvelopeSet.add(id);
+    this.seenEnvelopeOrder.push(id);
+    if (this.seenEnvelopeOrder.length > 500) {
+      const oldest = this.seenEnvelopeOrder.shift();
+      if (oldest) {
+        this.seenEnvelopeSet.delete(oldest);
+      }
+    }
+    return true;
+  }
+
+  private isP2pAlive(): boolean {
+    return this.fileChannel.isOpen() || this.pc?.connectionState === 'connected';
+  }
+
   private handlePartnerLeft(leftPeerId: string): void {
     if (leftPeerId !== this.partnerId) {
       return;
     }
+    this.clearLwtGraceTimer();
+    this.clearRingRetryTimer();
     this.partnerPresent = false;
     this.partnerId = null;
     this.partnerPublicKeyKey = null;
@@ -748,6 +809,9 @@ export class P2PSession {
     if (envelope.senderId === this.peerId) {
       return;
     }
+    if (!this.markEnvelopeSeen(envelope.id)) {
+      return;
+    }
 
     const key =
       envelope.keyMode === 'session' && this.sessionKey ? this.sessionKey : this.keys.masterKey;
@@ -775,6 +839,11 @@ export class P2PSession {
       return;
     }
 
+    // Any valid frame from the current partner proves they are still alive.
+    if (this.partnerId === envelope.senderId && payload.kind !== 'peer-bye') {
+      this.clearLwtGraceTimer();
+    }
+
     switch (payload.kind) {
       case 'ecdh-hello':
         await this.completeEcdhHandshake(envelope.senderId, payload.publicKeyJwk, payload.nickname);
@@ -789,9 +858,31 @@ export class P2PSession {
         await this.flushUnsentMessages();
         return;
 
-      case 'peer-bye':
+      case 'peer-bye': {
+        if (envelope.senderId !== this.partnerId) {
+          return;
+        }
+        // Single-broker LWT can fire during brief Wi-Fi/NAT blips while the peer is still alive
+        // on the other broker or live WebRTC P2P channel. Probe before tearing down the session.
+        if (payload.reason === 'lwt') {
+          if (this.isP2pAlive()) {
+            void this.sendPresenceAnnounce(true);
+            return;
+          }
+          if (this.lwtGraceTimer === null) {
+            void this.sendPresenceAnnounce(true);
+            this.lwtGraceTimer = window.setTimeout(() => {
+              this.lwtGraceTimer = null;
+              if (!this.destroyed && !this.isP2pAlive() && this.partnerId === envelope.senderId) {
+                this.handlePartnerLeft(envelope.senderId);
+              }
+            }, 6000);
+          }
+          return;
+        }
         this.handlePartnerLeft(envelope.senderId);
         return;
+      }
 
       case 'chat-message':
         this.callbacks.onChatMessage(payload.message);
@@ -985,6 +1076,9 @@ export class P2PSession {
 
   private handleCallIntent(action: CallIntentAction, video: boolean, callId: string): void {
     if (action === 'ring') {
+      if (this.callState.status === 'incoming' && this.callState.callId === callId) {
+        return;
+      }
       if (this.callState.status !== 'idle') {
         void this.sendCallIntent('busy', video, callId);
         return;
@@ -1003,6 +1097,7 @@ export class P2PSession {
     }
 
     if (action === 'accept' && this.callState.callId === callId) {
+      this.clearRingRetryTimer();
       this.updateCallState({
         status: 'connected',
         startedAt: Date.now(),
@@ -1121,6 +1216,7 @@ export class P2PSession {
   }
 
   private cleanupCallMedia(): void {
+    this.clearRingRetryTimer();
     this.stopScreenShare();
     if (this.pc) {
       for (const sender of this.pc.getSenders()) {

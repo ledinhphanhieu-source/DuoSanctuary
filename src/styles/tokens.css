@@ -1381,7 +1381,14 @@ a:focus-visible {
   }
 
   .local-video-pip {
-    width: 108px;
+    top: 54px;
+    right: var(--space-2);
+    bottom: auto;
+    width: 92px;
+  }
+
+  .video-viewport {
+    min-height: 220px;
   }
 }
 

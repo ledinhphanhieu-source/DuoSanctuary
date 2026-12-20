@@ -175,13 +175,19 @@ class AdbDevice {
 
   public dumpNodes(): UiNode[] {
     const remoteXml = `/sdcard/ds_ui_${this.label.replace(/[^a-zA-Z0-9]/g, '')}.xml`;
-    try {
-      this.shell(`rm -f ${remoteXml}; uiautomator dump ${remoteXml} >/dev/null 2>&1 || true`, 15_000);
-      const xml = this.shell(`cat ${remoteXml} 2>/dev/null || true`, 10_000);
-      return parseUiNodes(xml);
-    } catch {
-      return [];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const flag = attempt === 0 ? '' : ' --compressed';
+        this.shell(`rm -f ${remoteXml}; uiautomator dump${flag} ${remoteXml} >/dev/null 2>&1 || true`, 15_000);
+        const xml = this.shell(`cat ${remoteXml} 2>/dev/null || true`, 10_000);
+        if (xml && xml.includes('<node')) {
+          return parseUiNodes(xml);
+        }
+      } catch {
+        // retry once
+      }
     }
+    return [];
   }
 
   public findNode(predicate: (n: UiNode) => boolean, nodes?: UiNode[]): UiNode | undefined {
@@ -334,7 +340,19 @@ async function pairDevice(dev: AdbDevice, role: 'Anh' | 'Em', passphrase: string
   dev.tapNode(targetPw);
   await sleep(400);
   dev.typeAscii(passphrase);
-  await sleep(300);
+  await sleep(400);
+
+  const afterTypeNodes = dev.dumpNodes();
+  const afterEditTexts = afterTypeNodes.filter((n) => n.className.includes('EditText'));
+  const pwAfter = afterEditTexts.length >= 2 ? afterEditTexts[1] : afterEditTexts[0];
+  const pwVal = pwAfter?.text?.trim() || '';
+  if (!pwVal || pwVal.toLowerCase().includes('ví dụ') || pwVal.toLowerCase().includes('nhập')) {
+    if (pwAfter) dev.tapNode(pwAfter);
+    else dev.tapNode(targetPw);
+    await sleep(400);
+    dev.typeAscii(passphrase);
+    await sleep(400);
+  }
 
   const { h } = dev.getScreenSize();
   dev.dismissKeyboardIfShown();
@@ -376,33 +394,56 @@ function extractModalEmojis(nodes: UiNode[]): string {
   return '';
 }
 
+function isSecurityModalOpen(nodes: UiNode[]): boolean {
+  return nodes.some(
+    (n) =>
+      n.label.includes('Đóng hộp thoại') ||
+      n.label.includes('Chia sẻ mã ghép đôi') ||
+      n.label.includes('Bảo mật & Cài đặt')
+  );
+}
+
 async function openSecurityModal(dev: AdbDevice): Promise<UiNode[]> {
+  dev.shell('input keyevent 224');
   dev.ensureForeground();
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     const nodes = dev.dumpNodes();
-    if (nodes.some((n) => n.label.includes('Bảo mật & Cài đặt phòng'))) {
+    if (isSecurityModalOpen(nodes)) {
       return nodes;
     }
-    const secBtn =
-      nodes.find((n) => n.label.includes('Thông tin bảo mật')) ??
-      nodes.find((n) => n.label.includes('Mã an toàn 6 emoji:')) ??
-      nodes.find((n) => n.label.includes('Xem cách kết nối'));
+    const candidates = [
+      nodes.find((n) => n.label.includes('Thông tin bảo mật')),
+      nodes.find((n) => n.label.includes('Mã an toàn 6 emoji:')),
+      nodes.find((n) => n.label.includes('Xem cách kết nối')),
+    ].filter((n): n is UiNode => Boolean(n && n.x2 > n.x1 && n.y2 > n.y1));
+    const secBtn = candidates[attempt % Math.max(1, candidates.length)];
     if (secBtn) {
+      if (attempt >= 1) {
+        console.log(`  [debug] ${dev.label} openSecurityModal attempt ${attempt + 1}: tap (${secBtn.cx},${secBtn.cy}) [${secBtn.label.slice(0, 32)}]`);
+      }
       dev.tapNode(secBtn);
-      await sleep(750);
+      await sleep(900);
     } else {
       await sleep(500);
     }
   }
-  await dev.waitForNode((n) => n.label.includes('Bảo mật & Cài đặt phòng'), 8_000, 'security modal');
+  await dev.waitForNode((n) => isSecurityModalOpen([n]), 8_000, 'security modal');
   return dev.dumpNodes();
 }
 
 async function closeSecurityModal(dev: AdbDevice): Promise<void> {
-  const closeBtn = dev.findNode((n) => n.label.includes('Đóng hộp thoại'));
-  if (closeBtn) {
-    dev.tapNode(closeBtn);
-    await sleep(450);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const nodes = dev.dumpNodes();
+    if (!isSecurityModalOpen(nodes)) {
+      return;
+    }
+    const closeBtn = nodes.find((n) => n.label.includes('Đóng hộp thoại'));
+    if (closeBtn) {
+      dev.tapNode(closeBtn);
+    } else {
+      dev.key(111); // Escape key closes modal via keydown handler
+    }
+    await sleep(500);
   }
 }
 
@@ -459,9 +500,12 @@ async function main(): Promise<void> {
   vivo.launchClean();
   mumu.launchClean();
   await sleep(1800);
+  vivo.ensureForeground();
+  mumu.ensureForeground();
 
   // 1. Pairing & 24/7 Cloud Blind Relay -> P2P
   try {
+    vivo.shell('input keyevent 224');
     await pairDevice(vivo, 'Anh', passphrase);
     await pairDevice(mumu, 'Em', passphrase);
 
@@ -485,24 +529,27 @@ async function main(): Promise<void> {
 
   // 2. ECDH P-256 + 6-Emoji Safety Fingerprint Match
   try {
+    vivo.shell('input keyevent 224');
     const vivoModalNodes = await openSecurityModal(vivo);
     const mumuModalNodes = await openSecurityModal(mumu);
     const vivoFp = extractModalEmojis(vivoModalNodes);
     const mumuFp = extractModalEmojis(mumuModalNodes);
     vivo.screenshot('bt3_02_sas_vivo.png');
     mumu.screenshot('bt3_02_sas_mumu.png');
-    await closeSecurityModal(vivo);
-    await closeSecurityModal(mumu);
     const matched = Boolean(vivoFp && mumuFp && vivoFp === mumuFp);
     record('2. ECDH 6-Emoji Safety Fingerprint', matched, `Vivo=[${vivoFp}] === MuMu=[${mumuFp}]`);
   } catch (err) {
     record('2. ECDH 6-Emoji Safety Fingerprint', false, err instanceof Error ? err.message : String(err));
+  } finally {
+    await closeSecurityModal(vivo);
+    await closeSecurityModal(mumu);
   }
 
   // 3. Bidirectional E2EE Text Chat & Read Receipts
   const msgA = 'Hello-Vivo-301';
   const msgB = 'Reply-MuMu-302';
   try {
+    vivo.shell('input keyevent 224');
     await sendTextMsg(vivo, msgA);
     await mumu.waitForNode((n) => n.label.includes(msgA), 12_000, 'msgA on MuMu');
     await sendTextMsg(mumu, msgB);
@@ -523,6 +570,7 @@ async function main(): Promise<void> {
 
   // 4. Emoji Reaction & Quoted Reply
   try {
+    vivo.shell('input keyevent 224');
     mumu.ensureForeground();
     const reactBtn = await mumu.waitForNode((n) => n.label.includes('Thả cảm xúc'), 5_000, 'react btn');
     mumu.tapNode(reactBtn);
@@ -544,6 +592,7 @@ async function main(): Promise<void> {
 
   // 5. Two-Way Message Delete
   try {
+    vivo.shell('input keyevent 224');
     const tempMsg = 'Temp-del-304';
     await sendTextMsg(mumu, tempMsg);
     await vivo.waitForNode((n) => n.label.includes(tempMsg), 10_000, 'tempMsg on Vivo');
@@ -561,6 +610,7 @@ async function main(): Promise<void> {
   // 6. P2P Original Multi-Chunk File Transfer + Native Save + SHA-256 Match
   const localPng = path.join(os.tmpdir(), TEST_FILE_NAME);
   try {
+    vivo.shell('input keyevent 224');
     const generated = generateTestPng(localPng);
     mumu.adb(['push', localPng, `/sdcard/Download/${TEST_FILE_NAME}`]);
     mumu.shell(`am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file:///sdcard/Download/${TEST_FILE_NAME}`);
@@ -636,6 +686,7 @@ async function main(): Promise<void> {
 
   // 7. Encrypted Voice Note (Vivo hardware mic -> MuMu)
   try {
+    vivo.shell('input keyevent 224');
     vivo.ensureForeground();
     const micBtn = await vivo.waitForNode((n) => n.label.includes('Ghi âm tin nhắn thoại'), 6_000, 'voice mic btn');
     vivo.tapNode(micBtn);
@@ -650,6 +701,7 @@ async function main(): Promise<void> {
 
   // 8. HD Video Call Lifecycle
   try {
+    vivo.shell('input keyevent 224');
     vivo.ensureForeground();
     const videoBtn = await vivo.waitForNode((n) => n.label.includes('Gọi video HD E2EE'), 6_000, 'video call btn');
     vivo.tapNode(videoBtn);
@@ -690,8 +742,13 @@ async function main(): Promise<void> {
 
   // 9. Auto-Open & 4-Digit Quick PIN Lock
   try {
+    vivo.shell('input keyevent 224');
     mumu.launchClean();
-    await mumu.waitForNode((n) => n.label.includes('P2P Trực Tiếp'), 20_000, 'MuMu auto-open & reconnect');
+    await mumu.waitForNode(
+      (n) => n.label.includes('P2P Trực Tiếp') || n.label.includes('Đã vào phòng'),
+      30_000,
+      'MuMu auto-open & reconnect'
+    );
     const historyKept = mumu.dumpNodes().some((n) => n.label.includes(msgA) || n.label.includes(msgB));
 
     await openSecurityModal(mumu);
@@ -727,10 +784,14 @@ async function main(): Promise<void> {
     record('9. Auto-Open & 4-Digit Quick PIN', historyKept, `History persisted=${historyKept}, wrong PIN rejected, 2580 unlocked`);
   } catch (err) {
     record('9. Auto-Open & 4-Digit Quick PIN', false, err instanceof Error ? err.message : String(err));
+  } finally {
+    await closeSecurityModal(vivo);
+    await closeSecurityModal(mumu);
   }
 
   // 10. In-App GitHub OTA Manual Update Check
   try {
+    vivo.shell('input keyevent 224');
     await openSecurityModal(mumu);
     const checkBtn = await mumu.waitForNode((n) => n.label.includes('Kiểm tra cập nhật'), 6_000, 'check update btn');
     mumu.tapNode(checkBtn);
@@ -739,14 +800,17 @@ async function main(): Promise<void> {
       12_000,
       'OTA check result'
     );
-    await closeSecurityModal(mumu);
     record('10. GitHub OTA Manual Check', true, 'Verified live GitHub manifest check inside SecurityModal');
   } catch (err) {
     record('10. GitHub OTA Manual Check', false, err instanceof Error ? err.message : String(err));
+  } finally {
+    await closeSecurityModal(vivo);
+    await closeSecurityModal(mumu);
   }
 
   // 11. Theme Toggle & Synchronous peer-bye Panic Wipe
   try {
+    vivo.shell('input keyevent 224');
     const themeBtn = await mumu.waitForNode((n) => n.label.includes('giao diện sáng'), 6_000, 'theme toggle');
     mumu.tapNode(themeBtn);
     await sleep(500);

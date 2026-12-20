@@ -69,6 +69,7 @@ export type InnerPeerPayload =
     }
   | {
       kind: 'peer-bye';
+      reason?: 'explicit' | 'lwt';
     }
   | {
       kind: 'chat-message';
