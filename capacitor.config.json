@@ -1,0 +1,11 @@
+{
+  "appId": "com.duosanctuary.privateapp",
+  "appName": "Duo Sanctuary",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}
